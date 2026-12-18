@@ -167,15 +167,31 @@ def tissue_profile(samples: list, compilation: str, max_samples: int = 250) -> d
             "top_tissue": dist[0]["tissue"]}
 
 
+MIN_INTRON_BP = 60      # below this a human intron cannot be spliced; it is an alignment artifact
+MIN_COVERAGE = 3.0      # a junction carried by 1-2 reads per sample is misalignment noise
+
+
+def sanity_fail(j: dict) -> str:
+    """Why this junction cannot be a real splice event. '' means it passes."""
+    length = (j.get("end") or 0) - (j.get("start") or 0)
+    if length < MIN_INTRON_BP:
+        return f"intron {length} bp — below the ~{MIN_INTRON_BP} bp minimum for a spliceable human intron"
+    if (j.get("coverage_median") or 0) < MIN_COVERAGE:
+        return f"median coverage {j.get('coverage_median')} — at or below read-level noise"
+    return ""
+
+
 def score_junction(j: dict, motif: str, kind: str, tissue: dict, known_now) -> float:
-    s = min(30.0, 10 * math.log10(max(j["samples_count"], 1)))
-    s += min(15.0, 5 * math.log2(1 + max(j["coverage_median"], 0)))
+    # recurrence and depth are the two independent signals; depth was under-weighted
+    # before, which collapsed every score onto the `kind` constant.
+    s = min(25.0, 8 * math.log10(max(j["samples_count"], 1)))
+    s += min(30.0, 10 * math.log2(1 + max(j["coverage_median"], 0)))
     s += {"GT-AG": 15, "GC-AG": 8, "AT-AC": 8}.get(motif, 0)
     s += {"novel_exon_or_cryptic": 10, "alt_splice_site": 8, "novel_combination": 5}[kind]
     if tissue.get("specific"):
         s += 10
-    if known_now is False:
-        s += 20
+    # no constant for "not in Ensembl": every queued candidate has it, so it
+    # added nothing but made the scores look artificially high.
     return round(s, 1)
 
 
@@ -213,6 +229,48 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
              "Each surviving junction becomes a candidate in the review queue. Claude frames, attacks and "
              "keeps or kills each one via `conjecture_queue` / `conjecture_review`.", ""]
     new, known, failed, queued = 0, 0, [], []
+    dropped = Counter()
+
+    # --- positive control: prove the Ensembl check can recognise a KNOWN junction ---
+    # Without this, a broken lookup silently reports every junction as novel.
+    calib, controls = {"ok": False, "tested": 0, "matched": 0, "offsets": ensembl.DEFAULT_OFFSETS}, []
+    for g in gl:
+        if len(controls) >= 5:
+            break
+        try:
+            allj = snaptron.junctions(g, compilation, novel_only=False, min_samples=min_samples)
+        except Exception as e:
+            ctx.log(f"  {g}: Snaptron failed during calibration: {str(e)[:80]}")
+            continue
+        ann = sorted([j for j in allj if j["annotated"]], key=lambda j: -j["samples_count"])
+        controls += [(j["chrom"], j["start"], j["end"]) for j in ann[:2]]
+    if controls:
+        calib = ensembl.calibrate(controls)
+        ctx.log(f"Ensembl calibration: offsets {tuple(calib['offsets'])} recognised "
+                f"{calib['matched']}/{calib['tested']} known junction(s) — "
+                + ("trusted" if calib["ok"] else "NOT TRUSTED"))
+    else:
+        ctx.log("Ensembl calibration: no annotated control junctions available")
+
+    if not calib["ok"]:
+        lines += ["## Aborted — the novelty check failed its positive control", "",
+                  f"Tried every ±1 coordinate convention against {calib['tested']} junction(s) that Snaptron "
+                  f"already marks as annotated; the best recognised only {calib['matched']}. Until the Ensembl "
+                  "lookup can identify a junction it is *supposed* to know, 'not in Ensembl' means nothing, so "
+                  "nothing was queued.", "",
+                  "Likely causes: Ensembl REST unreachable from this host, or a coordinate convention outside "
+                  "±1. Check the run log above for the lookup error.", ""]
+        return {"genes": gl, "compilation": compilation, "new_candidates": 0, "auto_killed_known": 0,
+                "failed_genes": gl, "queue": counts()["needs_review"], "kept_total": counts()["kept"],
+                "queued_ids": [], "aborted": "ensembl_calibration_failed",
+                "calibration": {k: v for k, v in calib.items() if k != "offsets"}}, lines
+
+    offsets = tuple(calib["offsets"])
+    lines.insert(3, f"Novelty check calibrated: offsets {offsets} recognised {calib['matched']} of "
+                    f"{calib['tested']} known junctions. Sanity gates: intron ≥ {MIN_INTRON_BP} bp, "
+                    f"median coverage ≥ {MIN_COVERAGE}.")
+    lines.insert(4, "")
+
     for g in gl:
         ctx.log(f"Mining {g}")
         try:
@@ -222,6 +280,17 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             failed.append(g)
             continue
         js = [j for j in js if not j["annotated"]]
+        # drop what cannot be a splice event before anything is scored or queued
+        kept_js = []
+        for j in js:
+            why = sanity_fail(j)
+            if why:
+                dropped["intron shorter than %d bp" % MIN_INTRON_BP if why.startswith("intron")
+                        else "median coverage below %g" % MIN_COVERAGE] += 1
+                ctx.log(f"  dropped {j['chrom']}:{j['start']}-{j['end']} — {why}")
+            else:
+                kept_js.append(j)
+        js = kept_js
         for j in js:
             j["_motif"] = motif_class(j["left_motif"], j["right_motif"], j["strand"])
         js.sort(key=lambda j: (j["_motif"] == "GT-AG", j["samples_count"], j["coverage_median"]), reverse=True)
@@ -230,7 +299,7 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
         gene_rows = []
         for j in js[:max_per_gene]:
             kind = junction_kind(j)
-            ens = ensembl.check_junction(j["chrom"], j["start"], j["end"])
+            ens = ensembl.check_junction(j["chrom"], j["start"], j["end"], offsets)
             tissue = tissue_profile(j["samples"], compilation)
             known_now = ens.get("known")
             sc = score_junction(j, j["_motif"], kind, tissue, known_now)
@@ -259,14 +328,21 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
                 queued.append(cid)
             gene_rows.append((cid, title, sc, j, kind, tissue, known_now))
         if gene_rows:
-            lines += [f"## {g}", "", f"Prior art (Europe PMC, splicing papers): {art.get('hits', 'n/a')}", "",
-                      "| id | junction | kind | samples | median cov | top tissue | in Ensembl now | score |",
-                      "|---|---|---|---|---|---|---|---|"]
+            if "hits" in art:
+                pa = f"{art['hits']} paper(s)"
+            elif art.get("error"):
+                pa = f"**lookup failed** — {art['error']}"
+            else:
+                pa = "not run"
+            lines += [f"## {g}", "", f"Prior art (Europe PMC, splicing papers): {pa}", "",
+                      "| id | junction | intron bp | kind | samples | median cov | top tissue | in Ensembl now | score |",
+                      "|---|---|---|---|---|---|---|---|---|"]
             for cid, title, sc, j, kind, tissue, kn in gene_rows:
                 tt = f"{tissue['top_tissue']} ({tissue['top'][0]['share']:.0%})" if tissue else "—"
                 kn_s = {True: "yes (auto-killed)", False: "**no**", None: "unchecked"}[kn]
-                lines.append(f"| c{cid} | {j['chrom']}:{j['start']}-{j['end']} | {kind.replace('_', ' ')} | "
-                             f"{j['samples_count']} | {j['coverage_median']} | {tt} | {kn_s} | {sc} |")
+                lines.append(f"| c{cid} | {j['chrom']}:{j['start']}-{j['end']} | {j['end'] - j['start']:,} | "
+                             f"{kind.replace('_', ' ')} | {j['samples_count']} | {j['coverage_median']} | "
+                             f"{tt} | {kn_s} | {sc} |")
             lines.append("")
     lines += ["## Caveats", "",
               "- A recurrent unannotated junction is a lead, not a discovery: it can be an alignment artifact, "
@@ -275,11 +351,22 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
               "samples GTEx has per tissue (brain and muscle are over-represented).",
               "- Prior-art counts are gene-level; a junction may be described in a paper even when absent from "
               "Ensembl. The reviewer must check.", ""]
+    if dropped:
+        lines += ["## Dropped before review (sanity gates)", "",
+                  "These cannot be real splice events, so they never reached the queue.", "",
+                  "| reason | junctions |", "|---|---|"]
+        lines += [f"| {k} | {v} |" for k, v in dropped.most_common()]
+        lines.append("")
+    if snaptron.LAST_SAMPLE_HEADER:
+        ctx.log("Snaptron sample columns: " + ", ".join(snaptron.LAST_SAMPLE_HEADER[:12]))
+
     c = counts()
     summary = {"genes": gl, "compilation": compilation, "new_candidates": new, "auto_killed_known": known,
-               "failed_genes": failed, "queue": c["needs_review"], "kept_total": c["kept"], "queued_ids": queued}
-    lines.insert(2, f"**{new} new candidates queued**, {known} auto-killed (already in current Ensembl). "
-                    f"Review queue now holds {c['needs_review']}.")
+               "failed_genes": failed, "queue": c["needs_review"], "kept_total": c["kept"],
+               "queued_ids": queued, "dropped_by_sanity": sum(dropped.values()),
+               "calibration": {"offsets": list(offsets), "matched": calib["matched"], "tested": calib["tested"]}}
+    lines.insert(2, f"**{new} new candidates queued**, {known} auto-killed (already in current Ensembl), "
+                    f"{sum(dropped.values())} dropped as impossible. Review queue now holds {c['needs_review']}.")
     lines.insert(3, "")
     return summary, lines
 

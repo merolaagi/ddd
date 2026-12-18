@@ -97,24 +97,37 @@ def junctions(region: str, compilation: str = "gtexv2", novel_only: bool = True,
     return parse_junctions(_get(f"{compilation}/snaptron", params))
 
 
+LAST_SAMPLE_HEADER: list = []   # set by parse_samples so a run can report the real column names
+
+
+def _is_tissue_name(v: str) -> bool:
+    """A tissue is a name ('Brain - Cortex'), never a number. Guards against
+    silently picking a numeric id or coverage column and printing '6.5' as a tissue."""
+    v = (v or "").strip()
+    return bool(v) and any(ch.isalpha() for ch in v)
+
+
 def parse_samples(tsv: str) -> dict:
     """{sample_id: tissue} from Snaptron sample metadata (GTEx SMTS/SMTSD, else best guess)."""
+    global LAST_SAMPLE_HEADER
     lines = [ln for ln in tsv.splitlines() if ln.strip()]
     if not lines:
         return {}
-    head = lines[0].split("\t")
+    head = lines[0].lstrip("#").split("\t")
+    LAST_SAMPLE_HEADER = head
     idx = {h: i for i, h in enumerate(head)}
-    sid_col = next((c for c in ("rail_id", "sample_id", "id") if c in idx), head[0])
-    tis_col = next((c for c in ("SMTS", "smts", "gdc_cases.project.primary_site", "tissue", "SMTSD")
+    sid_col = next((c for c in ("rail_id", "sample_id", "id", "external_id") if c in idx), head[0])
+    tis_col = next((c for c in ("SMTSD", "SMTS", "smtsd", "smts",
+                                "gdc_cases.project.primary_site", "tissue", "body_site")
                     if c in idx), None)
     if tis_col is None:
         return {}
     out = {}
+    i, j = idx[sid_col], idx[tis_col]
     for ln in lines[1:]:
         p = ln.split("\t")
-        i, j = idx[sid_col], idx[tis_col]
-        if i < len(p) and j < len(p) and p[j]:
-            out[p[i]] = p[j]
+        if i < len(p) and j < len(p) and _is_tissue_name(p[j]):
+            out[p[i]] = p[j].strip()
     return out
 
 
