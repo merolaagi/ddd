@@ -171,6 +171,31 @@ MIN_INTRON_BP = 60      # below this a human intron cannot be spliced; it is an 
 MIN_COVERAGE = 3.0      # a junction carried by 1-2 reads per sample is misalignment noise
 
 
+def implausible(j: dict, gene_strand: str | None = None) -> str:
+    """Reasons a junction cannot be *this gene's* splicing, independent of depth.
+    These three rules accounted for roughly half of the manual review kills."""
+    st = (j.get("strand") or "").strip()
+    if st not in ("+", "-"):
+        return "strand unresolved — cannot be assigned to a transcript"
+    if gene_strand and st != gene_strand:
+        return f"antisense to the gene (junction {st}, gene {gene_strand})"
+    if j.get("_motif") == "non-canonical":
+        return "non-canonical splice dinucleotides"
+    return ""
+
+
+# Testis transcribes nearly every gene at low level ("transcriptional scanning"),
+# so a testis-dominant junction is the expected background of any recurrence scan.
+PROMISCUOUS_TISSUES = ("testis",)
+
+
+def tissue_implausible(tissue: dict) -> str:
+    t = (tissue.get("top_tissue") or "").lower()
+    if tissue.get("specific") and any(p in t for p in PROMISCUOUS_TISSUES):
+        return f"{tissue['top_tissue']}-dominant — promiscuous low-level transcription, not function"
+    return ""
+
+
 def sanity_fail(j: dict) -> str:
     """Why this junction cannot be a real splice event. '' means it passes."""
     length = (j.get("end") or 0) - (j.get("start") or 0)
@@ -280,19 +305,33 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             failed.append(g)
             continue
         js = [j for j in js if not j["annotated"]]
-        # drop what cannot be a splice event before anything is scored or queued
+        for j in js:
+            j["_motif"] = motif_class(j["left_motif"], j["right_motif"], j["strand"])
+        # the gene's own strand, so antisense calls can be rejected outright
+        ginfo = ensembl.gene(g) or {}
+        gene_strand = {1: "+", -1: "-"}.get(ginfo.get("strand"))
+        if gene_strand:
+            ctx.log(f"  {g} is on the {gene_strand} strand")
+        # drop what cannot be this gene's splicing, before anything is scored or queued
         kept_js = []
         for j in js:
-            why = sanity_fail(j)
+            why = sanity_fail(j) or implausible(j, gene_strand)
             if why:
-                dropped["intron shorter than %d bp" % MIN_INTRON_BP if why.startswith("intron")
-                        else "median coverage below %g" % MIN_COVERAGE] += 1
+                if why.startswith("intron"):
+                    key = "intron shorter than %d bp" % MIN_INTRON_BP
+                elif why.startswith("median coverage"):
+                    key = "median coverage below %g" % MIN_COVERAGE
+                elif why.startswith("antisense"):
+                    key = "antisense to the gene"
+                elif why.startswith("strand"):
+                    key = "strand unresolved"
+                else:
+                    key = "non-canonical splice dinucleotides"
+                dropped[key] += 1
                 ctx.log(f"  dropped {j['chrom']}:{j['start']}-{j['end']} — {why}")
             else:
                 kept_js.append(j)
         js = kept_js
-        for j in js:
-            j["_motif"] = motif_class(j["left_motif"], j["right_motif"], j["strand"])
         js.sort(key=lambda j: (j["_motif"] == "GT-AG", j["samples_count"], j["coverage_median"]), reverse=True)
         ctx.log(f"  {len(js)} unannotated junctions ≥ {min_samples} samples; checking top {min(len(js), max_per_gene)}")
         art = prior_art(g) if (check_prior_art and js) else {}
@@ -301,6 +340,11 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             kind = junction_kind(j)
             ens = ensembl.check_junction(j["chrom"], j["start"], j["end"], offsets)
             tissue = tissue_profile(j["samples"], compilation)
+            why_t = tissue_implausible(tissue)
+            if why_t:
+                dropped["promiscuous tissue (testis-dominant)"] += 1
+                ctx.log(f"  dropped {j['chrom']}:{j['start']}-{j['end']} — {why_t}")
+                continue
             known_now = ens.get("known")
             sc = score_junction(j, j["_motif"], kind, tissue, known_now)
             loc = f"{j['chrom']}:{j['start']}-{j['end']}({j['strand']})"
