@@ -560,6 +560,23 @@ class ToggleReq(BaseModel):
     enabled: bool
 
 
+
+@app.get("/api/conjectures")
+def api_conjectures(status: str = "needs_review", limit: int = 50, gene: str = ""):
+    from .company import conjectures as conj
+    return {"counts": conj.counts(), "items": conj.listing(status, limit=min(limit, 500), gene=gene)}
+
+
+@app.post("/api/conjectures/{cid}/review")
+def api_conjecture_review(cid: int, body: dict):
+    from .company import conjectures as conj
+    try:
+        return conj.review(cid, body.get("verdict", ""), body.get("statement", ""), body.get("rationale", ""),
+                           body.get("test_plan", ""), body.get("confidence", ""), body.get("reviewer", "founder"))
+    except (ValueError, KeyError) as e:
+        raise HTTPException(400, str(e))
+
+
 @app.get("/api/company")
 def company_overview():
     return engine.overview()

@@ -56,6 +56,11 @@ DEPARTMENTS = [
                "Turn a validated lead into a runnable program: staged experiments, CRO tasks, outreach and "
                "milestones — the Pipeline-in-a-Person orchestration a solo founder needs.",
                ["programs planned"]),
+    Department("conj", "Conjectures", "Skeptic",
+               "Mine public genomics data (Snaptron/GTEx splice junctions first) for things that look new, "
+               "auto-kill what current Ensembl already knows, and queue the survivors for Claude to frame, "
+               "attack and keep or kill. Kept conjectures form the public catalog.",
+               ["candidates queued", "conjectures kept"]),
     Department("swarm", "Swarm Supervisor", "Overseer",
                "Keep the worker agents busy on the focus diseases, judge their output, escalate what's worthy "
                "to the founder (inbox + email), and spawn new specialist agents to attack gaps. Always on.",
@@ -189,6 +194,17 @@ PLAYBOOKS = {p.name: p for p in [
              {"disease": {"type": "str", "default": "idiopathic pulmonary fibrosis"},
               "molecules": {"type": "text", "default": "CC(=O)Oc1ccccc1C(=O)O\nCN1CCC[C@H]1c1cccnc1"},
               "top_targets": {"type": "int", "default": 15}}, pb.discovery_program),
+    Playbook("conjecture_mine_splice", "Splice-junction miner", "conj",
+             "For each gene: splice junctions that no annotation knows yet recur across hundreds of GTEx "
+             "(or TCGA/SRA) samples, via Snaptron — no downloads. Scores motif, recurrence, coverage and "
+             "tissue specificity, auto-kills anything current Ensembl already has, and queues the rest "
+             "for review (conjecture_queue). Leads, not discoveries.",
+             {"genes": {"type": "text", "default": "MAPT\nSNCA\nAPP\nGRIN1\nNRXN1\nSCN1A\nCACNA1C\nSHANK3"},
+              "compilation": {"type": "str", "default": "gtexv2"},
+              "min_samples": {"type": "int", "default": 200},
+              "max_per_gene": {"type": "int", "default": 4},
+              "check_prior_art": {"type": "bool", "default": True}},
+             pb.conjecture_mine_splice),
     Playbook("pub_weekly_digest", "Weekly digest", "pub",
              "Summarise the week's runs, refresh repo activity for the open index and rebuild the public page.",
              {"days": {"type": "int", "default": 7}, "check_repos": {"type": "bool", "default": True}},
@@ -264,6 +280,11 @@ def recommend_next(playbook: str, summary) -> list:
                          "why": f"{s['regressions']} task(s) scored worse than before — data or code changed."})
         recs.append({"label": "Publish the leaderboard", "playbook": "pub_weekly_digest",
                      "params": {}, "auto": False, "why": "Push the refreshed ddd score to the public page."})
+    elif playbook == "conjecture_mine_splice":
+        if s.get("queue"):
+            recs.append({"label": f"Review {s['queue']} queued conjecture(s)", "tool": "conjecture_queue",
+                         "params": {}, "auto": False,
+                         "why": "Claude frames each candidate as a falsifiable claim, plays skeptic, and keeps or kills it."})
     elif playbook == "discovery_program":
         d = s.get("disease")
         if d:

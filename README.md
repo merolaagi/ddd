@@ -1,4 +1,4 @@
-# ddd · v0.12.0
+# ddd · v0.45.0
 
 **A headless drug-discovery intelligence company on one Mac.** No staff: six
 departments run as agents executing playbooks on a schedule or on request. The
@@ -64,6 +64,27 @@ budget bands, and go/no-go gates — grounded in ddd's target ranking. It's the
 orchestration layer a solo founder needs; ddd drafts and tracks the plan, you
 make the calls. In-silico still can't cross the wet-lab/capital roadblock — this
 plans the work, it doesn't run the mice.
+
+## Conjectures department (v0.45.0)
+
+Claude-Conjectures-style discovery on public genomics data, on your Claude
+subscription with no API spend.
+
+1. **Mine (code only):** `conjecture_mine_splice {genes}` asks Snaptron for
+   splice junctions that no annotation knows but that recur in ≥ 200 GTEx
+   samples. It scores motif (GT-AG etc.), recurrence, coverage and tissue
+   specificity, then auto-kills anything current Ensembl already has. Nothing
+   is downloaded; Snaptron, Ensembl REST and Europe PMC are free and keyless.
+2. **Review (Claude in chat):** `conjecture_queue` returns evidence packets;
+   Claude plays skeptic, writes a falsifiable statement + a cheap test, and
+   calls `conjecture_review(keep|kill)`.
+3. **Curate & publish (founder):** kept conjectures appear at
+   `/public/conjectures.html`. `POST /api/conjectures/{id}/review` lets you
+   override any verdict (`reopen` sends it back to the queue).
+
+Try from Claude: *"Run conjecture_mine_splice on MAPT, SNCA, GRIN1, then review
+the queue."* Leads, not discoveries: artifacts and paralog mismapping are the
+usual killers.
 
 ## Operating it from Claude (no API spend)
 

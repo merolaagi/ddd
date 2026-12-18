@@ -384,6 +384,15 @@ def literature_discovery(ctx, disease: str = "", max_papers: int = 20,
                        max_compounds=int(max_compounds), design=bool(design))
 
 
+def conjecture_mine_splice(ctx, genes: str = "", compilation: str = "gtexv2", min_samples: int = 200,
+                           max_per_gene: int = 4, check_prior_art: bool = True):
+    """Conjectures: unannotated, recurrent splice junctions → review queue."""
+    from . import conjectures as cj
+    return cj.mine_splice(ctx, genes, compilation=compilation, min_samples=int(min_samples),
+                          max_per_gene=int(max_per_gene), check_prior_art=bool(check_prior_art),
+                          run_id=getattr(ctx, "run_id", None))
+
+
 def swarm_tick(ctx, max_dispatch: int = 1):
     """One heartbeat of the supervisor swarm: harvest finished runs, escalate what's
     worthy, spawn specialist agents for gaps, top up and dispatch new work."""

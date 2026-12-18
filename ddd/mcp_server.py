@@ -17,6 +17,7 @@ from .armory import TOOLS, run_tool
 from .company import charter as charter_mod
 from .company import db as cdb
 from .company import engine
+from .company import conjectures as conj
 from .company.paths import safe_report
 from . import index_catalog, vcell
 from .company import programs as company_programs
@@ -38,6 +39,9 @@ mcp = MCPServer(
         "on a task, leaderboard to compare, and the kg_* tools to reason over the PrimeKG "
         "knowledge graph (genes, drugs, diseases, phenotypes, pathways). armory_list and "
         "armory_run pull up on-demand tools such as site_recon (HAR capture + analysis + REA). "
+        "Conjectures department: company_run('conjecture_mine_splice', {genes}) mines public splice "
+        "junctions; then conjecture_queue gives you evidence packets — frame each as a falsifiable claim, "
+        "argue against it, and call conjecture_review(keep|kill). Be a harsh skeptic. "
         "Predictions are "
         "fingerprint baselines on public data, not validated assays."
     ),
@@ -450,6 +454,47 @@ def virtual_cell() -> dict:
     return vcell.overview()
 
 
+# ---------------------------------------------------------------- Conjectures
+
+@mcp.tool()
+def conjecture_queue(limit: int = 5, gene: str = "") -> dict:
+    """Candidates waiting for review, highest score first, each with its full evidence
+    packet (junction, motif, recurrence, coverage, tissue profile, current-Ensembl check,
+    gene-level prior art, genome-browser links).
+
+    Your job for each one, as a harsh skeptic:
+      1. Try to explain it away: alignment artifact, paralog/pseudogene mismapping,
+         intron retention noise, non-canonical motif, known isoform missing from
+         Ensembl, already described in literature (search if you can).
+      2. If it survives, write ONE falsifiable statement (what is true, where, and
+         what would disprove it), the rationale, and a concrete cheap test
+         (e.g. RT-PCR primers spanning the junction in the top tissue, long-read
+         check in public data, minigene assay).
+      3. Call conjecture_review(id, 'keep' | 'kill', ...). Kill liberally."""
+    items = conj.listing("needs_review", limit=min(int(limit), 20), gene=gene)
+    return {"counts": conj.counts(), "items": items}
+
+
+@mcp.tool()
+def conjecture_review(conjecture_id: int, verdict: str, statement: str = "", rationale: str = "",
+                      test_plan: str = "", confidence: str = "") -> dict:
+    """Record a verdict on a queued conjecture. verdict: 'keep', 'kill' or 'reopen'.
+    keep requires a falsifiable `statement` and a `test_plan`. `rationale` should say
+    why it survived (or, for kill, why it died). confidence: low | medium | high.
+    Kept conjectures are published to /public/conjectures.html."""
+    try:
+        return conj.review(int(conjecture_id), verdict, statement, rationale, test_plan, confidence, "claude")
+    except (ValueError, KeyError) as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
+def conjectures_catalog(status: str = "kept", limit: int = 30) -> dict:
+    """The conjecture catalog. status: kept | killed | known | needs_review | all."""
+    return {"counts": conj.counts(), "items": conj.listing(status, limit=min(int(limit), 200)),
+            "public_page": "/public/conjectures.html"}
+
+
 @mcp.tool()
 def company_overview() -> dict:
     """The company at a glance: charter, departments with their playbooks and last runs,
@@ -462,7 +507,8 @@ def company_run(playbook: str, params: dict | None = None) -> dict:
     """Start a department playbook in the background and return its run id. Playbooks:
     intel_watchlist_sweep, intel_recon {url}, bench_full_sweep {include_llm, llm_sample},
     bio_target_dossier {disease, top}, chem_molecule_triage {smiles, label},
-    discovery_program {disease, molecules, top_targets}, pub_weekly_digest {days}."""
+    discovery_program {disease, molecules, top_targets}, pub_weekly_digest {days},
+    conjecture_mine_splice {genes, compilation, min_samples, max_per_gene}."""
     return {"run_id": engine.start(playbook, params or {}, trigger="mcp"),
             "next": "poll company_run_status(run_id); when done, company_report(report)"}
 

@@ -1,0 +1,315 @@
+"""Conjectures department: mine public genomics data for things that look new,
+kill what is already known, and hand the survivors to a reasoner for review.
+
+Division of labour (zero API spend):
+  * Miners are deterministic code on public data (Snaptron, Ensembl, Europe PMC).
+  * The hard reasoning (framing a falsifiable conjecture, playing skeptic,
+    proposing a test) is done by Claude through the MCP tools conjecture_queue /
+    conjecture_review, i.e. on the founder's Claude subscription in chat.
+  * The founder curates: only 'kept' conjectures reach the public catalog.
+
+First miner: unannotated splice junctions that recur across hundreds of GTEx
+samples. Statuses: needs_review → kept | killed; 'known' = auto-killed because
+current Ensembl already has it.
+"""
+from __future__ import annotations
+
+import html
+import json
+import math
+import sqlite3
+import time
+from collections import Counter
+
+import httpx
+
+from ..config import DB_PATH
+from ..sources import ensembl, snaptron
+from .paths import PUBLIC
+
+SCHEMA = """
+create table if not exists conjectures (
+  id integer primary key autoincrement,
+  key text unique not null,
+  miner text not null,
+  gene text,
+  title text,
+  status text not null default 'needs_review',
+  score real default 0,
+  evidence text,
+  statement text,
+  rationale text,
+  test_plan text,
+  confidence text,
+  reviewer text,
+  run_id integer,
+  created real,
+  updated real
+);
+create index if not exists conj_status on conjectures(status, score);
+"""
+STATUSES = ("needs_review", "kept", "killed", "known")
+
+
+def conn():
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.executescript(SCHEMA)
+    return c
+
+
+def _row(r):
+    if r is None:
+        return None
+    d = dict(r)
+    if d.get("evidence"):
+        try:
+            d["evidence"] = json.loads(d["evidence"])
+        except Exception:
+            pass
+    return d
+
+
+def upsert(key, miner, gene, title, score, evidence, status="needs_review", run_id=None) -> tuple[int, bool]:
+    """Insert a new candidate; never overwrite a reviewed one. Returns (id, is_new)."""
+    now = time.time()
+    with conn() as c:
+        r = c.execute("select id, status from conjectures where key=?", (key,)).fetchone()
+        if r:
+            if r["status"] in ("needs_review", "known"):
+                c.execute("update conjectures set score=?, evidence=?, status=?, updated=? where id=?",
+                          (score, json.dumps(evidence), status, now, r["id"]))
+            return r["id"], False
+        cur = c.execute("insert into conjectures(key, miner, gene, title, status, score, evidence, run_id, created, updated)"
+                        " values (?,?,?,?,?,?,?,?,?,?)",
+                        (key, miner, gene, title, status, score, json.dumps(evidence), run_id, now, now))
+        return cur.lastrowid, True
+
+
+def get(cid: int):
+    with conn() as c:
+        return _row(c.execute("select * from conjectures where id=?", (cid,)).fetchone())
+
+
+def listing(status: str = "needs_review", limit: int = 20, gene: str = ""):
+    q, args = "select * from conjectures where 1=1", []
+    if status and status != "all":
+        q += " and status=?"
+        args.append(status)
+    if gene:
+        q += " and gene=?"
+        args.append(gene.upper())
+    q += " order by score desc, id limit ?"
+    args.append(int(limit))
+    with conn() as c:
+        return [_row(r) for r in c.execute(q, args).fetchall()]
+
+
+def counts() -> dict:
+    with conn() as c:
+        rows = c.execute("select status, count(*) n from conjectures group by status").fetchall()
+    out = {s: 0 for s in STATUSES}
+    out.update({r["status"]: r["n"] for r in rows})
+    return out
+
+
+def review(cid: int, verdict: str, statement: str = "", rationale: str = "", test_plan: str = "",
+           confidence: str = "", reviewer: str = "claude") -> dict:
+    verdict = (verdict or "").lower().strip()
+    if verdict not in ("keep", "kill", "reopen"):
+        raise ValueError("verdict must be keep, kill or reopen")
+    if verdict == "keep" and not (statement.strip() and test_plan.strip()):
+        raise ValueError("a kept conjecture needs a falsifiable statement and a test_plan")
+    status = {"keep": "kept", "kill": "killed", "reopen": "needs_review"}[verdict]
+    with conn() as c:
+        if not c.execute("select 1 from conjectures where id=?", (cid,)).fetchone():
+            raise KeyError(f"no conjecture {cid}")
+        c.execute("update conjectures set status=?, statement=coalesce(nullif(?,''),statement),"
+                  " rationale=coalesce(nullif(?,''),rationale), test_plan=coalesce(nullif(?,''),test_plan),"
+                  " confidence=coalesce(nullif(?,''),confidence), reviewer=?, updated=? where id=?",
+                  (status, statement, rationale, test_plan, confidence, reviewer, time.time(), cid))
+    if status == "kept" or verdict == "reopen":
+        export_catalog()
+    return get(cid)
+
+
+# ------------------------------------------------------------------ scoring
+
+def motif_class(left: str, right: str, strand: str) -> str:
+    pair = f"{left}-{right}"
+    if strand == "-":
+        table = {"CT-AC": "GT-AG", "CT-GC": "GC-AG", "GT-AT": "AT-AC"}
+    else:
+        table = {"GT-AG": "GT-AG", "GC-AG": "GC-AG", "AT-AC": "AT-AC"}
+    return table.get(pair, "non-canonical")
+
+
+def junction_kind(j: dict) -> str:
+    l, r = j["left_annotated"], j["right_annotated"]
+    if l and r:
+        return "novel_combination"      # both splice sites known, never paired (e.g. exon skipping)
+    if l or r:
+        return "alt_splice_site"        # one new 5' or 3' splice site
+    return "novel_exon_or_cryptic"      # neither site known: unannotated exon, cryptic splicing, new gene
+
+
+def tissue_profile(samples: list, compilation: str, max_samples: int = 250) -> dict:
+    top = sorted(samples, key=lambda s: -s[1])[:max_samples]
+    if not top:
+        return {}
+    tissues = snaptron.sample_tissues([s for s, _ in top], compilation)
+    c = Counter(tissues.get(s) for s, _ in top if tissues.get(s))
+    n = sum(c.values())
+    if not n:
+        return {}
+    dist = [{"tissue": t, "share": round(k / n, 3), "n": k} for t, k in c.most_common(6)]
+    return {"sampled": n, "top": dist, "specific": dist[0]["share"] >= 0.6 and n >= 30,
+            "top_tissue": dist[0]["tissue"]}
+
+
+def score_junction(j: dict, motif: str, kind: str, tissue: dict, known_now) -> float:
+    s = min(30.0, 10 * math.log10(max(j["samples_count"], 1)))
+    s += min(15.0, 5 * math.log2(1 + max(j["coverage_median"], 0)))
+    s += {"GT-AG": 15, "GC-AG": 8, "AT-AC": 8}.get(motif, 0)
+    s += {"novel_exon_or_cryptic": 10, "alt_splice_site": 8, "novel_combination": 5}[kind]
+    if tissue.get("specific"):
+        s += 10
+    if known_now is False:
+        s += 20
+    return round(s, 1)
+
+
+def prior_art(gene: str) -> dict:
+    q = f'"{gene}" AND (splicing OR "splice variant" OR isoform OR "alternative exon")'
+    try:
+        r = httpx.get("https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+                      params={"query": q, "format": "json", "pageSize": 3, "resultType": "lite",
+                              "sort": "CITED desc"}, timeout=30)
+        r.raise_for_status()
+        d = r.json()
+        papers = [{"title": a.get("title"), "year": a.get("pubYear"), "pmid": a.get("pmid"),
+                   "cited": a.get("citedByCount")} for a in (d.get("resultList") or {}).get("result", [])]
+        return {"query": q, "hits": d.get("hitCount", 0), "top": papers}
+    except Exception as e:
+        return {"query": q, "error": str(e)[:120]}
+
+
+# ------------------------------------------------------------------ miner
+
+def _genes(genes) -> list[str]:
+    if isinstance(genes, str):
+        genes = genes.replace(",", "\n").split()
+    return [g.strip().upper() for g in genes if g and g.strip()][:40]
+
+
+def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
+                max_per_gene: int = 4, check_prior_art: bool = True, run_id=None) -> tuple[dict, list]:
+    gl = _genes(genes)
+    if not gl:
+        raise ValueError("give one or more gene symbols")
+    lines = ["# Conjectures: splice-junction miner", "",
+             f"Compilation **{compilation}** · genes: {', '.join(gl)} · junctions must be unannotated in "
+             f"Snaptron and seen in ≥ {min_samples} samples.", "",
+             "Each surviving junction becomes a candidate in the review queue. Claude frames, attacks and "
+             "keeps or kills each one via `conjecture_queue` / `conjecture_review`.", ""]
+    new, known, failed, queued = 0, 0, [], []
+    for g in gl:
+        ctx.log(f"Mining {g}")
+        try:
+            js = snaptron.junctions(g, compilation, novel_only=True, min_samples=min_samples)
+        except Exception as e:
+            ctx.log(f"  {g}: Snaptron failed: {e}")
+            failed.append(g)
+            continue
+        js = [j for j in js if not j["annotated"]]
+        for j in js:
+            j["_motif"] = motif_class(j["left_motif"], j["right_motif"], j["strand"])
+        js.sort(key=lambda j: (j["_motif"] == "GT-AG", j["samples_count"], j["coverage_median"]), reverse=True)
+        ctx.log(f"  {len(js)} unannotated junctions ≥ {min_samples} samples; checking top {min(len(js), max_per_gene)}")
+        art = prior_art(g) if (check_prior_art and js) else {}
+        gene_rows = []
+        for j in js[:max_per_gene]:
+            kind = junction_kind(j)
+            ens = ensembl.check_junction(j["chrom"], j["start"], j["end"])
+            tissue = tissue_profile(j["samples"], compilation)
+            known_now = ens.get("known")
+            sc = score_junction(j, j["_motif"], kind, tissue, known_now)
+            loc = f"{j['chrom']}:{j['start']}-{j['end']}({j['strand']})"
+            ev = {
+                "gene": g, "junction": loc, "compilation": compilation, "kind": kind,
+                "motif": j["_motif"], "raw_motif": f"{j['left_motif']}-{j['right_motif']}",
+                "intron_length": j["length"], "samples_count": j["samples_count"],
+                "coverage_median": j["coverage_median"], "coverage_sum": j["coverage_sum"],
+                "donor_annotated_in_snaptron": j["left_annotated"] if j["strand"] != "-" else j["right_annotated"],
+                "acceptor_annotated_in_snaptron": j["right_annotated"] if j["strand"] != "-" else j["left_annotated"],
+                "ensembl": ens, "tissues": tissue, "prior_art": art,
+                "links": {
+                    "snaptron": f"{snaptron.BASE}/{compilation}/snaptron?regions={j['chrom']}:{j['start']}-{j['end']}",
+                    "ensembl": f"https://www.ensembl.org/Homo_sapiens/Location/View?r={j['chrom'].removeprefix('chr')}:{j['start'] - 200}-{j['end'] + 200}",
+                    "ucsc": f"https://genome.ucsc.edu/cgi-bin/hgTracks?db=hg38&position={j['chrom']}:{j['start'] - 200}-{j['end'] + 200}",
+                },
+            }
+            status = "known" if known_now else "needs_review"
+            title = f"{g}: {kind.replace('_', ' ')} junction {loc}"
+            cid, is_new = upsert(f"splice:{compilation}:{loc}", "splice_junction", g, title, sc, ev, status, run_id)
+            if known_now:
+                known += 1
+            elif is_new:
+                new += 1
+                queued.append(cid)
+            gene_rows.append((cid, title, sc, j, kind, tissue, known_now))
+        if gene_rows:
+            lines += [f"## {g}", "", f"Prior art (Europe PMC, splicing papers): {art.get('hits', 'n/a')}", "",
+                      "| id | junction | kind | samples | median cov | top tissue | in Ensembl now | score |",
+                      "|---|---|---|---|---|---|---|---|"]
+            for cid, title, sc, j, kind, tissue, kn in gene_rows:
+                tt = f"{tissue['top_tissue']} ({tissue['top'][0]['share']:.0%})" if tissue else "—"
+                kn_s = {True: "yes (auto-killed)", False: "**no**", None: "unchecked"}[kn]
+                lines.append(f"| c{cid} | {j['chrom']}:{j['start']}-{j['end']} | {kind.replace('_', ' ')} | "
+                             f"{j['samples_count']} | {j['coverage_median']} | {tt} | {kn_s} | {sc} |")
+            lines.append("")
+    lines += ["## Caveats", "",
+              "- A recurrent unannotated junction is a lead, not a discovery: it can be an alignment artifact, "
+              "a pseudogene/paralog mismapping, intron-retention noise or a known isoform missing from Ensembl.",
+              "- Tissue shares come from the highest-coverage samples only and are not normalised for how many "
+              "samples GTEx has per tissue (brain and muscle are over-represented).",
+              "- Prior-art counts are gene-level; a junction may be described in a paper even when absent from "
+              "Ensembl. The reviewer must check.", ""]
+    c = counts()
+    summary = {"genes": gl, "compilation": compilation, "new_candidates": new, "auto_killed_known": known,
+               "failed_genes": failed, "queue": c["needs_review"], "kept_total": c["kept"], "queued_ids": queued}
+    lines.insert(2, f"**{new} new candidates queued**, {known} auto-killed (already in current Ensembl). "
+                    f"Review queue now holds {c['needs_review']}.")
+    lines.insert(3, "")
+    return summary, lines
+
+
+# ------------------------------------------------------------------ catalog
+
+def export_catalog() -> str:
+    kept = listing("kept", limit=500)
+    rows = []
+    for k in kept:
+        ev = k.get("evidence") or {}
+        links = ev.get("links") or {}
+        lk = " · ".join(f'<a href="{html.escape(u)}">{html.escape(n)}</a>' for n, u in links.items())
+        rows.append(f"""<article><h2>C{k['id']} · {html.escape(k.get('title') or '')}</h2>
+<p class="st">{html.escape(k.get('statement') or '')}</p>
+<p><b>Why it might be real:</b> {html.escape(k.get('rationale') or '')}</p>
+<p><b>How to test it:</b> {html.escape(k.get('test_plan') or '')}</p>
+<p class="m">Confidence: {html.escape(k.get('confidence') or 'unrated')} · {ev.get('samples_count', '?')} samples
+in {html.escape(ev.get('compilation', ''))} · motif {html.escape(ev.get('motif', ''))} · {lk}</p></article>""")
+    page = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ddd conjectures</title><style>
+body{{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;color:#222;background:#faf9f7}}
+h1{{font-size:1.6rem}} article{{border-top:1px solid #ddd;padding:1rem 0}} h2{{font-size:1.05rem;margin:.2rem 0}}
+.st{{font-size:1.05rem;font-weight:600}} .m{{color:#666;font-size:.85rem}} a{{color:#8a6d1d}}</style></head><body>
+<h1>ddd conjectures</h1>
+<p>Machine-mined, human-curated hypotheses from public genomics data. Each is a lead to test, not a result.
+Generated by ddd's Conjectures department (code miners + Claude review + founder curation).
+Updated {time.strftime('%Y-%m-%d %H:%M')}. {len(kept)} kept.</p>
+{''.join(rows) or '<p>No kept conjectures yet.</p>'}
+</body></html>"""
+    out = PUBLIC / "conjectures.html"
+    out.write_text(page)
+    return str(out)
