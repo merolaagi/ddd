@@ -7,6 +7,7 @@ and embed these later for RAG, but the live search already grounds answers.
 """
 from __future__ import annotations
 
+import time
 from collections import defaultdict
 
 import httpx
@@ -14,14 +15,35 @@ import httpx
 BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 ANNO = "https://www.ebi.ac.uk/europepmc/annotations_api/annotationsByArticleIds"
 
+# Europe PMC is a free service and intermittently slow; a single read timeout
+# used to abort a whole discovery mission, so every call retries with backoff.
+TIMEOUT = httpx.Timeout(45.0, connect=10.0)
+RETRIES = 3
+_TRANSIENT = (408, 429, 500, 502, 503, 504)
+
+
+def _get_json(url: str, params, timeout=TIMEOUT, tries: int = RETRIES):
+    last = None
+    for k in range(tries):
+        try:
+            r = httpx.get(url, params=params, timeout=timeout, follow_redirects=True)
+            if r.status_code in _TRANSIENT:
+                last = RuntimeError(f"Europe PMC returned HTTP {r.status_code}")
+            else:
+                r.raise_for_status()
+                return r.json()
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            last = e
+        if k < tries - 1:
+            time.sleep(1.5 * (2 ** k))          # 1.5s, then 3s
+    raise last or RuntimeError("Europe PMC request failed")
+
 
 def search(query: str, limit: int = 8, sort: str = "CITED desc") -> dict:
-    r = httpx.get(BASE, params={"query": query, "format": "json",
-                                "pageSize": min(max(limit, 1), 25),
-                                "resultType": "lite", "sort": sort},
-                  timeout=30, follow_redirects=True)
-    r.raise_for_status()
-    res = (r.json().get("resultList") or {}).get("result", [])
+    data = _get_json(BASE, {"query": query, "format": "json",
+                            "pageSize": min(max(limit, 1), 25),
+                            "resultType": "lite", "sort": sort})
+    res = (data.get("resultList") or {}).get("result", [])
     papers = []
     for a in res[:limit]:
         src, pid, doi = a.get("source"), a.get("id"), a.get("doi")
@@ -60,10 +82,7 @@ def annotate(papers: list, types: tuple = _TYPES) -> dict:
         for t in types:
             params.append(("type", t))
         try:
-            r = httpx.get(ANNO, params=params, timeout=40, follow_redirects=True)
-            if r.status_code != 200:
-                continue
-            data = r.json()
+            data = _get_json(ANNO, params)
         except Exception:
             continue
         for art in (data or []):

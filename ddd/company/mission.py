@@ -36,11 +36,24 @@ def run(ctx, disease: str, max_targets_try: int = 4, want: int = 1,
 
     # --- Agent 1: Reader -------------------------------------------------
     ctx.log("▶ Agent 1 · Reader — reading the literature")
-    lit_sum, _ = ld.discover(ctx, disease, design=False)
-    targets = lit_sum.get("targets") or []
+    lit_sum, targets, source = {}, [], "literature"
+    try:
+        lit_sum, _ = ld.discover(ctx, disease, design=False)
+        targets = lit_sum.get("targets") or []
+    except Exception as e:
+        # Europe PMC is free and intermittently slow; one outage must not waste
+        # the whole mission slot. Fall back to Open Targets associations.
+        ctx.log(f"– Reader — literature unavailable ({str(e)[:70]}); falling back to Open Targets")
+        source = "open targets (literature unavailable)"
+        try:
+            from ..sources import opentargets
+            ot = opentargets.disease_targets(disease, size=max_targets_try * 3) or {}
+            targets = [t["symbol"] for t in (ot.get("rows") or []) if t.get("symbol")]
+        except Exception as e2:
+            ctx.log(f"✗ Reader — Open Targets also unavailable: {str(e2)[:70]}")
     if not targets:
-        raise ValueError("Reader found no validated targets for this condition.")
-    ctx.log(f"✓ Reader — {lit_sum.get('papers_read')} papers → targets: {', '.join(targets)}")
+        raise ValueError(f"Reader found no validated targets for this condition (source: {source}).")
+    ctx.log(f"✓ Reader — via {source} → targets: {', '.join(targets[:max_targets_try])}")
 
     found, trail = [], []
     for gene in targets[:max_targets_try]:
