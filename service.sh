@@ -67,6 +67,18 @@ _wait_up() {
   return 1
 }
 
+_why_down() {
+  echo ""
+  echo "Startup did not complete. Reproducing the import directly:"
+  echo "--- .venv python -c 'import ddd.app' ---"
+  "$PY" -c "import ddd.app" 2>&1 | tail -15
+  for f in "logs/$WEB_LABEL.err" "logs/$MCP_LABEL.err"; do
+    [ -f "$f" ] || continue
+    echo "--- $f (last traceback) ---"
+    awk '/Traceback \(most recent call last\)/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$f" | tail -25
+  done
+}
+
 cmd_install() {
   for p in "$WEB_PORT" "$MCP_PORT"; do
     pids=$(lsof -ti tcp:"$p" -sTCP:LISTEN 2>/dev/null || true)
@@ -78,7 +90,7 @@ cmd_install() {
   _boot "$MCP_LABEL"
   _boot "$WEB_LABEL"
   echo "Installed. ddd is now supervised by launchd (auto-restarts on crash, starts on login)."
-  _wait_up || true
+  _wait_up || _why_down
   cmd_status
 }
 
@@ -86,7 +98,7 @@ cmd_restart() {
   launchctl kickstart -k "$DOMAIN/$MCP_LABEL" 2>/dev/null || _boot "$MCP_LABEL"
   launchctl kickstart -k "$DOMAIN/$WEB_LABEL" 2>/dev/null || _boot "$WEB_LABEL"
   echo "Restarted both services."
-  _wait_up || true
+  _wait_up || _why_down
   cmd_status
 }
 
