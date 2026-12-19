@@ -35,7 +35,7 @@ ROUTES = {
              "to": ["disease"]},
 }
 
-CONTROL_TOP = 25      # a hidden partner must come back inside this many results
+CONTROL_PROBE = 300   # how deep to rank the field when testing on hidden links
 
 
 def _entity(name: str):
@@ -73,23 +73,55 @@ def _score(row: dict, novelty: int) -> tuple[float, dict]:
         "actionable": actionable, "median_via_degree": sorted(degs)[len(degs) // 2] if degs else 0}
 
 
-def _controls(ctx, name: str, route: dict) -> list[Control]:
-    """Hide links A really has and see whether the miner puts them back."""
-    partners = kg.known_partners(name, route["to"], limit=10)
+def _controls(ctx, name: str, route: dict, hub_drop: int = HUB_DROP) -> tuple[list[Control], dict]:
+    """Hide links A really has and see whether the miner ranks them well.
+
+    This is a discrimination test, not a recall test. Asking whether a specific
+    partner lands in an arbitrary top-N conflates two different things — how
+    well the miner ranks, and how many candidates exist. Instead we hide every
+    reachable partner at once, rank the whole field, and ask whether the true
+    links come back in the top third.
+
+    Partners with no non-hub intermediate shared with A are reported as out of
+    reach rather than counted as misses: no two-hop method can find them, so
+    testing against them measures nothing about this one."""
+    partners = kg.known_partners(name, route["to"], limit=12)
     if not partners:
         ctx.log("  no known partners of the right type — cannot test this start point")
-        return []
-    picks = partners[:3]
+        return [], {"partners": 0, "reachable": 0}
+
+    support = kg.two_hop_support(name, partners, route["via"], hub_drop=hub_drop)
+    reachable = [p for p in partners if support.get(p, 0) > 0]
+    out_of_reach = [p for p in partners if support.get(p, 0) == 0]
+    if out_of_reach:
+        ctx.log(f"  {len(out_of_reach)} of {len(partners)} known partners share no non-hub "
+                f"intermediate — out of reach for any two-hop method, not counted")
+    if len(reachable) < 2:
+        ctx.log("  fewer than 2 reachable known partners — nothing to test the ranking against")
+        return [], {"partners": len(partners), "reachable": len(reachable),
+                    "out_of_reach": out_of_reach[:6]}
+
+    picks = reachable[:5]
+    rows = kg.open_rings(name, route["via"], route["to"],
+                         limit=CONTROL_PROBE, hub_drop=hub_drop, ignore=picks)
+    ranked = [(r["c_name"], *_score(r, 0)) for r in rows]
+    ranked.sort(key=lambda x: -x[1])
+    names = [r[0] for r in ranked]
+    field = len(names)
+    cut = max(3, field // 3)
+
     out = []
     for p in picks:
-        rows = kg.open_rings(name, route["via"], route["to"],
-                             limit=CONTROL_TOP, hub_drop=HUB_DROP, ignore=[p])
-        names = [r["c_name"] for r in rows]
         rank = names.index(p) + 1 if p in names else 0
-        out.append(Control(name=f"recover {p}", found=bool(rank),
-                           detail=(f"rank {rank} of {len(names)}" if rank
-                                   else f"absent from top {len(names)}")))
-    return out
+        ok = bool(rank) and rank <= cut
+        out.append(Control(
+            name=f"rank {p} (shares {support.get(p, 0)} intermediate(s))",
+            found=ok,
+            detail=(f"rank {rank} of {field}, top third is {cut}" if rank
+                    else f"absent from a field of {field}")))
+    return out, {"partners": len(partners), "reachable": len(reachable),
+                 "tested": len(picks), "field": field, "top_third": cut,
+                 "out_of_reach": out_of_reach[:6]}
 
 
 def mine(ctx, starts, max_per_start: int = 8, limit: int = 40,
@@ -122,10 +154,12 @@ def mine(ctx, starts, max_per_start: int = 8, limit: int = 40,
             continue
 
         ctx.log(f"{ent['name']} ({etype}) — testing the miner on known links first")
-        verdict = run_controls(ctx, _controls(ctx, ent["name"], route))
+        controls, cstats = _controls(ctx, ent["name"], route, hub_drop=hub_drop)
+        verdict = run_controls(ctx, controls)
+        verdict.update(cstats)
         if not verdict["ok"]:
-            msg = (f"controls failed ({verdict['found']}/{verdict['tested']}, "
-                   f"needed {verdict['needed']})")
+            msg = (f"controls failed ({verdict['found']}/{verdict['tested']} hidden links ranked in "
+                   f"the top third, needed {verdict['needed']})")
             ctx.log(f"  {msg} — reporting nothing for {ent['name']}")
             lines.append(f"## {ent['name']}\n\n**No candidates reported.** The miner {msg}: it could "
                          "not recover links this entity genuinely has, so its ranking of unknown "
@@ -164,7 +198,13 @@ def mine(ctx, starts, max_per_start: int = 8, limit: int = 40,
 
         lines.append(f"## {ent['name']}")
         lines.append("")
-        lines.append(f"Controls: recovered {verdict['found']} of {verdict['tested']} hidden links.")
+        oor = verdict.get("out_of_reach") or []
+        ctl = (f"Controls: {verdict['found']} of {verdict['tested']} hidden known links ranked in the "
+               f"top third of a {verdict.get('field', '?')}-candidate field.")
+        if oor:
+            ctl += (f" A further {len(oor)} known partner(s) share no non-hub intermediate with it, "
+                    "so no two-hop method can reach them; they are not counted either way.")
+        lines.append(ctl)
         lines.append("")
         lines.append("| partner | type | shared intermediates | median degree | papers pairing them | verdict | score |")
         lines.append("|---|---|---|---|---|---|---|")

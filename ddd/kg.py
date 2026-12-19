@@ -102,10 +102,31 @@ def open_rings(a: str, b_types: list, c_types: list, limit: int = 40,
         where c.type in $ctypes and c.idx <> a.idx
           and (c.name in $ignore or not exists { (a)-[:REL]-(c) })
         with a, c, collect(distinct {name: b.name, type: b.type, degree: bdeg}) as vias
-        return c.name as c_name, c.type as c_type, vias, size(vias) as n_via
-        order by n_via desc limit $limit""",
+        with c, vias, size(vias) as n_via,
+             size([v in vias where v.degree <= 200]) as n_specific
+        return c.name as c_name, c.type as c_type, vias, n_via, n_specific
+        order by n_specific desc, n_via desc limit $limit""",
               a=a, btypes=list(b_types), ctypes=list(c_types),
               limit=int(limit), hub_drop=int(hub_drop), ignore=list(ignore or []))
+
+
+def two_hop_support(a: str, partners: list, b_types: list, hub_drop: int = 2500):
+    """How many non-hub intermediates each named partner shares with A.
+
+    A control that tests a partner with zero shared intermediates measures
+    nothing: no two-hop method can reach it. This is what lets the open-ring
+    control say 'out of reach' instead of counting it as a miss."""
+    if not partners:
+        return {}
+    rows = _q("""
+        match (a:Entity) where toLower(a.name) = toLower($a) with a limit 1
+        match (c:Entity) where c.name in $partners
+        with a, c
+        optional match (a)-[:REL]-(b:Entity)-[:REL]-(c)
+        where b.type in $btypes and count{ (b)-[:REL]-() } <= $hub_drop
+        return c.name as name, count(distinct b) as shared""",
+              a=a, partners=list(partners), btypes=list(b_types), hub_drop=int(hub_drop))
+    return {r["name"]: r["shared"] for r in rows}
 
 
 def known_partners(a: str, c_types: list, limit: int = 12):
