@@ -26,6 +26,48 @@ def _get(path, params=None):
     return r.json()
 
 
+def paralog_offsets(symbol: str, max_paralogs: int = 20) -> list[dict]:
+    """Distances from this gene to each of its same-chromosome paralogs.
+
+    Why this matters: a read whose two halves align to two near-identical copies of
+    a gene produces a spurious "junction" whose span equals the distance between
+    the copies. So a junction whose length matches one of these offsets is the
+    signature of paralog mismapping, not splicing. Observed at HSPA1A/HSPA1B,
+    where junctions of 12,109-12,193 bp track the ~12.2 kb offset between them.
+    """
+    g = gene(symbol)
+    if not g or g.get("error") or not g.get("start"):
+        return []
+    chrom, s, e = g.get("chrom"), g.get("start"), g.get("end")
+    try:
+        hs = _get(f"/homology/symbol/human/{symbol}",
+                  {"type": "paralogues", "format": "condensed", "target_species": "human"})
+    except Exception:
+        return []
+    ids = []
+    for d in (hs.get("data") or []):
+        for h in (d.get("homologies") or []):
+            tid = (h.get("target") or {}).get("id")
+            if tid and tid != g.get("id"):
+                ids.append(tid)
+    out, seen = [], set()
+    for pid in ids[:max_paralogs]:
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            p = _get(f"/lookup/id/{pid}")
+        except Exception:
+            continue
+        if p.get("seq_region_name") != chrom:
+            continue          # a paralog on another chromosome cannot fake an intra-chrom junction
+        name = p.get("display_name") or pid
+        for a, b in ((s, p.get("start")), (e, p.get("end"))):
+            if a and b and a != b:
+                out.append({"paralog": name, "offset": abs(b - a)})
+    return out
+
+
 DEFAULT_OFFSETS = (-1, 1)   # documented Snaptron convention: exon ends at start-1, next starts at end+1
 
 

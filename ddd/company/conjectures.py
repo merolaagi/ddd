@@ -196,6 +196,21 @@ def tissue_implausible(tissue: dict) -> str:
     return ""
 
 
+PARALOG_TOL = 200   # bp; alignment wobble around the exact gene-to-paralog distance
+
+
+def paralog_offset_hit(span: int, offsets: list[dict], tol: int = PARALOG_TOL):
+    """The paralog whose distance from this gene matches the junction's span, if any.
+    Flagged rather than dropped: a real isoform could coincide with the offset, so the
+    reviewer decides. It costs the candidate heavily in the score."""
+    best = None
+    for o in offsets:
+        d = abs(span - o["offset"])
+        if d <= tol and (best is None or d < best[0]):
+            best = (d, o)
+    return {"paralog": best[1]["paralog"], "offset": best[1]["offset"], "delta": best[0]} if best else None
+
+
 def sanity_fail(j: dict) -> str:
     """Why this junction cannot be a real splice event. '' means it passes."""
     length = (j.get("end") or 0) - (j.get("start") or 0)
@@ -312,6 +327,16 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
         gene_strand = {1: "+", -1: "-"}.get(ginfo.get("strand"))
         if gene_strand:
             ctx.log(f"  {g} is on the {gene_strand} strand")
+        # distances to same-chromosome paralogs: a junction of that exact length is
+        # mismapping between near-identical copies, not splicing
+        try:
+            par_offsets = ensembl.paralog_offsets(g)
+        except Exception as e:
+            par_offsets = []
+            ctx.log(f"  paralog lookup skipped for {g}: {str(e)[:70]}")
+        if par_offsets:
+            ctx.log(f"  {g} has {len(par_offsets)} same-chromosome paralog offset(s); "
+                    f"junctions within {PARALOG_TOL} bp of one will be flagged")
         # drop what cannot be this gene's splicing, before anything is scored or queued
         kept_js = []
         for j in js:
@@ -346,7 +371,13 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
                 ctx.log(f"  dropped {j['chrom']}:{j['start']}-{j['end']} — {why_t}")
                 continue
             known_now = ens.get("known")
+            par = paralog_offset_hit(j["end"] - j["start"], par_offsets)
+            if par:
+                ctx.log(f"  flagged {j['chrom']}:{j['start']}-{j['end']} — span matches the "
+                        f"{g}-{par['paralog']} distance ({par['offset']:,} bp, off by {par['delta']})")
             sc = score_junction(j, j["_motif"], kind, tissue, known_now)
+            if par:
+                sc = round(sc - 25.0, 1)   # sinks to the bottom of the queue, still reviewable
             loc = f"{j['chrom']}:{j['start']}-{j['end']}({j['strand']})"
             ev = {
                 "gene": g, "junction": loc, "compilation": compilation, "kind": kind,
@@ -355,7 +386,7 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
                 "coverage_median": j["coverage_median"], "coverage_sum": j["coverage_sum"],
                 "donor_annotated_in_snaptron": j["left_annotated"] if j["strand"] != "-" else j["right_annotated"],
                 "acceptor_annotated_in_snaptron": j["right_annotated"] if j["strand"] != "-" else j["left_annotated"],
-                "ensembl": ens, "tissues": tissue, "prior_art": art,
+                "ensembl": ens, "tissues": tissue, "prior_art": art, "paralog_offset": par,
                 "links": {
                     "snaptron": f"{snaptron.BASE}/{compilation}/snaptron?regions={j['chrom']}:{j['start']}-{j['end']}",
                     "ensembl": f"https://www.ensembl.org/Homo_sapiens/Location/View?r={j['chrom'].removeprefix('chr')}:{j['start'] - 200}-{j['end'] + 200}",
@@ -370,7 +401,7 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             elif is_new:
                 new += 1
                 queued.append(cid)
-            gene_rows.append((cid, title, sc, j, kind, tissue, known_now))
+            gene_rows.append((cid, title, sc, j, kind, tissue, known_now, par))
         if gene_rows:
             if "hits" in art:
                 pa = f"{art['hits']} paper(s)"
@@ -379,14 +410,14 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             else:
                 pa = "not run"
             lines += [f"## {g}", "", f"Prior art (Europe PMC, splicing papers): {pa}", "",
-                      "| id | junction | intron bp | kind | samples | median cov | top tissue | in Ensembl now | score |",
-                      "|---|---|---|---|---|---|---|---|---|"]
-            for cid, title, sc, j, kind, tissue, kn in gene_rows:
+                      "| id | junction | intron bp | kind | samples | median cov | top tissue | paralog offset | in Ensembl now | score |",
+                      "|---|---|---|---|---|---|---|---|---|---|"]
+            for cid, title, sc, j, kind, tissue, kn, par in gene_rows:
                 tt = f"{tissue['top_tissue']} ({tissue['top'][0]['share']:.0%})" if tissue else "—"
                 kn_s = {True: "yes (auto-killed)", False: "**no**", None: "unchecked"}[kn]
                 lines.append(f"| c{cid} | {j['chrom']}:{j['start']}-{j['end']} | {j['end'] - j['start']:,} | "
                              f"{kind.replace('_', ' ')} | {j['samples_count']} | {j['coverage_median']} | "
-                             f"{tt} | {kn_s} | {sc} |")
+                             f"{tt} | {('**' + par['paralog'] + '**') if par else '—'} | {kn_s} | {sc} |")
             lines.append("")
     lines += ["## Caveats", "",
               "- A recurrent unannotated junction is a lead, not a discovery: it can be an alignment artifact, "
