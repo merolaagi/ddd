@@ -402,6 +402,20 @@ def conjecture_mine_splice(ctx, genes: str = "", compilation: str = "gtexv2", mi
                                         if min_coverage not in (None, "", "None") else None))
 
 
+def conjecture_open_ring(ctx, starts: str = "", max_per_start: int = 8,
+                         limit: int = 40, hub_drop: int = 2500):
+    """Conjectures: two-hop links PrimeKG has but the literature has never paired.
+
+    Each start entity is first tested on links it genuinely has: if the miner
+    cannot recover a hidden partner, it reports nothing for that entity rather
+    than offering an unranked guess.
+    """
+    from . import openring
+    return openring.mine(ctx, starts, max_per_start=int(max_per_start),
+                         limit=int(limit), hub_drop=int(hub_drop),
+                         run_id=getattr(ctx, "run_id", None))
+
+
 def swarm_tick(ctx, max_dispatch: int = 1):
     """One heartbeat of the supervisor swarm: harvest finished runs, escalate what's
     worthy, spawn specialist agents for gaps, top up and dispatch new work."""

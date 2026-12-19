@@ -510,7 +510,9 @@ def company_run(playbook: str, params: dict | None = None) -> dict:
     discovery_program {disease, molecules, top_targets}, pub_weekly_digest {days},
     conjecture_mine_splice {genes, compilation, min_samples, max_per_gene, mode, min_coverage}
     (mode 'excision' finds short cut-and-reseal scars: no intron floor, no motif requirement,
-    microhomology checked)."""
+    microhomology checked),
+    conjecture_open_ring {starts, max_per_start, limit, hub_drop} (two-hop PrimeKG links no
+    paper has ever paired; proves itself on hidden known links before reporting anything)."""
     return {"run_id": engine.start(playbook, params or {}, trigger="mcp"),
             "next": "poll company_run_status(run_id); when done, company_report(report)"}
 

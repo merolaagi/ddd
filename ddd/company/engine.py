@@ -207,6 +207,16 @@ PLAYBOOKS = {p.name: p for p in [
               "mode": {"type": "str", "default": "splice"},
               "min_coverage": {"type": "str", "default": ""}},
              pb.conjecture_mine_splice),
+    Playbook("conjecture_open_ring", "Open-ring miner", "conj",
+             "Swanson ABC over PrimeKG: things two hops from a disease, gene or drug that it does "
+             "not touch directly, and that no paper has ever paired with it. Charges for hub "
+             "intermediates, counts Europe PMC co-mentions as the novelty gate, and proves itself "
+             "on hidden known links before reporting anything. Questions, not findings.",
+             {"starts": {"type": "text", "default": "idiopathic pulmonary fibrosis\nParkinson disease"},
+              "max_per_start": {"type": "int", "default": 8},
+              "limit": {"type": "int", "default": 40},
+              "hub_drop": {"type": "int", "default": 2500}},
+             pb.conjecture_open_ring),
     Playbook("pub_weekly_digest", "Weekly digest", "pub",
              "Summarise the week's runs, refresh repo activity for the open index and rebuild the public page.",
              {"days": {"type": "int", "default": 7}, "check_repos": {"type": "bool", "default": True}},
@@ -282,7 +292,7 @@ def recommend_next(playbook: str, summary) -> list:
                          "why": f"{s['regressions']} task(s) scored worse than before — data or code changed."})
         recs.append({"label": "Publish the leaderboard", "playbook": "pub_weekly_digest",
                      "params": {}, "auto": False, "why": "Push the refreshed ddd score to the public page."})
-    elif playbook == "conjecture_mine_splice":
+    elif playbook in ("conjecture_mine_splice", "conjecture_open_ring"):
         if s.get("queue"):
             recs.append({"label": f"Review {s['queue']} queued conjecture(s)", "tool": "conjecture_queue",
                          "params": {}, "auto": False,

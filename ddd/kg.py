@@ -73,6 +73,51 @@ def path(a: str, b: str, max_hops: int = 4):
     return rows[0] if rows else {"nodes": [], "relations": []}
 
 
+def degree(name: str) -> int:
+    """How many edges a node carries. The forge charges for routing through
+    high-degree nodes, so this is what tells a specific claim from a filing
+    category."""
+    rows = _q("""
+        match (n:Entity) where toLower(n.name) = toLower($name) with n limit 1
+        return count{ (n)-[:REL]-() } as d""", name=name)
+    return rows[0]["d"] if rows else 0
+
+
+def open_rings(a: str, b_types: list, c_types: list, limit: int = 40,
+               hub_drop: int = 2500, ignore: list | None = None):
+    """Swanson ABC pattern: things two hops from A that A does not touch directly.
+
+    A-B and B-C are in the graph; A-C is not. Those open rings are where a
+    claim can still be made. Intermediates above `hub_drop` edges are thrown
+    out before they can connect everything to everything.
+
+    `ignore` relaxes the no-direct-link rule for named C nodes, which is how
+    the positive control hides a known A-C edge and checks we rediscover it."""
+    return _q("""
+        match (a:Entity) where toLower(a.name) = toLower($a) with a limit 1
+        match (a)-[:REL]-(b:Entity) where b.type in $btypes
+        with a, b, count{ (b)-[:REL]-() } as bdeg
+        where bdeg <= $hub_drop
+        match (b)-[:REL]-(c:Entity)
+        where c.type in $ctypes and c.idx <> a.idx
+          and (c.name in $ignore or not exists { (a)-[:REL]-(c) })
+        with a, c, collect(distinct {name: b.name, type: b.type, degree: bdeg}) as vias
+        return c.name as c_name, c.type as c_type, vias, size(vias) as n_via
+        order by n_via desc limit $limit""",
+              a=a, btypes=list(b_types), ctypes=list(c_types),
+              limit=int(limit), hub_drop=int(hub_drop), ignore=list(ignore or []))
+
+
+def known_partners(a: str, c_types: list, limit: int = 12):
+    """C nodes A *is* directly linked to — the held-out truth the open-ring
+    control hides and then tries to recover."""
+    return [r["name"] for r in _q("""
+        match (a:Entity) where toLower(a.name) = toLower($a) with a limit 1
+        match (a)-[:REL]-(c:Entity) where c.type in $ctypes
+        return distinct c.name as name limit $limit""",
+                                  a=a, ctypes=list(c_types), limit=int(limit))]
+
+
 def drug_targets(drug: str, limit: int = 50):
     return _q("""
         match (d:Drug) where toLower(d.name) = toLower($drug) with d limit 1
