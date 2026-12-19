@@ -508,7 +508,9 @@ def company_run(playbook: str, params: dict | None = None) -> dict:
     intel_watchlist_sweep, intel_recon {url}, bench_full_sweep {include_llm, llm_sample},
     bio_target_dossier {disease, top}, chem_molecule_triage {smiles, label},
     discovery_program {disease, molecules, top_targets}, pub_weekly_digest {days},
-    conjecture_mine_splice {genes, compilation, min_samples, max_per_gene}."""
+    conjecture_mine_splice {genes, compilation, min_samples, max_per_gene, mode, min_coverage}
+    (mode 'excision' finds short cut-and-reseal scars: no intron floor, no motif requirement,
+    microhomology checked)."""
     return {"run_id": engine.start(playbook, params or {}, trigger="mcp"),
             "next": "poll company_run_status(run_id); when done, company_report(report)"}
 

@@ -26,6 +26,42 @@ def _get(path, params=None):
     return r.json()
 
 
+def sequence(chrom: str, start: int, end: int) -> str:
+    """Plain genomic sequence for a region (GRCh38, forward strand). '' on failure."""
+    c = chrom[3:] if str(chrom).lower().startswith("chr") else chrom
+    if end < start or end - start > 10_000:
+        return ""
+    try:
+        r = httpx.get(f"{BASE}/sequence/region/human/{c}:{start}..{end}",
+                      params={"content-type": "text/plain"},
+                      headers={"Accept": "text/plain"}, timeout=30)
+        r.raise_for_status()
+        return (r.text or "").strip()
+    except Exception:
+        return ""
+
+
+def microhomology(chrom: str, start: int, end: int, k: int = 12) -> dict | None:
+    """Direct repeat shared by the start of a removed segment and the sequence just
+    after it.
+
+    A polymerase or reverse transcriptase that slips between two identical short
+    runs deletes everything between them, so a deletion flanked by microhomology is
+    the expected artifact rather than a cut-and-reseal event. The longer the shared
+    run, the more easily slippage explains the deletion without any enzyme.
+    """
+    a = sequence(chrom, start, start + k - 1)          # first bases of the removed segment
+    b = sequence(chrom, end + 1, end + k)              # bases immediately after it
+    if not a or not b:
+        return None
+    n = 0
+    for x, y in zip(a.upper(), b.upper()):
+        if x != y:
+            break
+        n += 1
+    return {"length": n, "repeat": a[:n], "removed_starts": a, "resumes": b}
+
+
 def paralog_offsets(symbol: str, max_paralogs: int = 20) -> list[dict]:
     """Distances from this gene to each of its same-chromosome paralogs.
 

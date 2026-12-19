@@ -170,16 +170,25 @@ def tissue_profile(samples: list, compilation: str, max_samples: int = 250) -> d
 MIN_INTRON_BP = 60      # below this a human intron cannot be spliced; it is an alignment artifact
 MIN_COVERAGE = 3.0      # a junction carried by 1-2 reads per sample is misalignment noise
 
+# --- excision mode -----------------------------------------------------------
+# Cut-and-reseal events ("scars") are NOT spliceosomal, so the two assumptions the
+# splice gates rest on do not hold: there is no minimum intron length (XBP1's known
+# unconventional excision removes 26 nt) and the ends carry no GT-AG motif. Running
+# a scar search under the splice gates silently discards exactly what it looks for.
+MIN_EXCISION_BP = 4
+MAX_EXCISION_BP = 1000
+MIN_EXCISION_COVERAGE = 1.0
 
-def implausible(j: dict, gene_strand: str | None = None) -> str:
-    """Reasons a junction cannot be *this gene's* splicing, independent of depth.
-    These three rules accounted for roughly half of the manual review kills."""
+
+def implausible(j: dict, gene_strand: str | None = None, mode: str = "splice") -> str:
+    """Reasons a junction cannot be *this gene's* event, independent of depth."""
     st = (j.get("strand") or "").strip()
     if st not in ("+", "-"):
-        return "strand unresolved — cannot be assigned to a transcript"
+        # an excision is not spliceosomal, so an unassigned strand is not fatal
+        return "" if mode == "excision" else "strand unresolved — cannot be assigned to a transcript"
     if gene_strand and st != gene_strand:
         return f"antisense to the gene (junction {st}, gene {gene_strand})"
-    if j.get("_motif") == "non-canonical":
+    if mode != "excision" and j.get("_motif") == "non-canonical":
         return "non-canonical splice dinucleotides"
     return ""
 
@@ -209,6 +218,24 @@ def paralog_offset_hit(span: int, offsets: list[dict], tol: int = PARALOG_TOL):
         if d <= tol and (best is None or d < best[0]):
             best = (d, o)
     return {"paralog": best[1]["paralog"], "offset": best[1]["offset"], "delta": best[0]} if best else None
+
+
+def _flagcell(mode, par, mh):
+    if mode == "excision":
+        return f"**{mh['length']} bp ({mh['repeat']})**" if (mh and mh["length"] >= 4) else "—"
+    return f"**{par['paralog']}**" if par else "—"
+
+
+def excision_fail(j: dict, min_coverage: float = MIN_EXCISION_COVERAGE) -> str:
+    """Length and depth gates for a cut-and-reseal event, not a spliced intron."""
+    length = (j.get("end") or 0) - (j.get("start") or 0)
+    if length < MIN_EXCISION_BP:
+        return f"removed segment {length} bp — too short to call"
+    if length > MAX_EXCISION_BP:
+        return f"removed segment {length:,} bp — longer than a scar; this is a splicing-scale event"
+    if (j.get("coverage_median") or 0) < min_coverage:
+        return f"median coverage {j.get('coverage_median')} — below the floor"
+    return ""
 
 
 def sanity_fail(j: dict) -> str:
@@ -259,10 +286,16 @@ def _genes(genes) -> list[str]:
 
 
 def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
-                max_per_gene: int = 4, check_prior_art: bool = True, run_id=None) -> tuple[dict, list]:
+                max_per_gene: int = 4, check_prior_art: bool = True, run_id=None,
+                mode: str = "splice", min_coverage: float | None = None) -> tuple[dict, list]:
     gl = _genes(genes)
     if not gl:
         raise ValueError("give one or more gene symbols")
+    mode = (mode or "splice").strip().lower()
+    if mode not in ("splice", "excision"):
+        raise ValueError("mode must be 'splice' or 'excision'")
+    min_cov = float(min_coverage) if min_coverage is not None else (
+        MIN_EXCISION_COVERAGE if mode == "excision" else MIN_COVERAGE)
     lines = ["# Conjectures: splice-junction miner", "",
              f"Compilation **{compilation}** · genes: {', '.join(gl)} · junctions must be unannotated in "
              f"Snaptron and seen in ≥ {min_samples} samples.", "",
@@ -306,9 +339,11 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
                 "calibration": {k: v for k, v in calib.items() if k != "offsets"}}, lines
 
     offsets = tuple(calib["offsets"])
+    gate_txt = (f"removed segment {MIN_EXCISION_BP}-{MAX_EXCISION_BP} bp, median coverage ≥ {min_cov}, "
+                "no splice-motif requirement" if mode == "excision"
+                else f"intron ≥ {MIN_INTRON_BP} bp, median coverage ≥ {min_cov}")
     lines.insert(3, f"Novelty check calibrated: offsets {offsets} recognised {calib['matched']} of "
-                    f"{calib['tested']} known junctions. Sanity gates: intron ≥ {MIN_INTRON_BP} bp, "
-                    f"median coverage ≥ {MIN_COVERAGE}.")
+                    f"{calib['tested']} known junctions. Mode **{mode}** · gates: {gate_txt}.")
     lines.insert(4, "")
 
     for g in gl:
@@ -340,12 +375,15 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
         # drop what cannot be this gene's splicing, before anything is scored or queued
         kept_js = []
         for j in js:
-            why = sanity_fail(j) or implausible(j, gene_strand)
+            why = (excision_fail(j, min_cov) if mode == "excision" else sanity_fail(j)) \
+                or implausible(j, gene_strand, mode)
             if why:
                 if why.startswith("intron"):
                     key = "intron shorter than %d bp" % MIN_INTRON_BP
                 elif why.startswith("median coverage"):
-                    key = "median coverage below %g" % MIN_COVERAGE
+                    key = "median coverage below %g" % min_cov
+                elif why.startswith("removed segment"):
+                    key = "outside the %d-%d bp scar range" % (MIN_EXCISION_BP, MAX_EXCISION_BP)
                 elif why.startswith("antisense"):
                     key = "antisense to the gene"
                 elif why.startswith("strand"):
@@ -371,6 +409,15 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
                 ctx.log(f"  dropped {j['chrom']}:{j['start']}-{j['end']} — {why_t}")
                 continue
             known_now = ens.get("known")
+            mh = None
+            if mode == "excision":
+                try:
+                    mh = ensembl.microhomology(j["chrom"], j["start"], j["end"])
+                except Exception:
+                    mh = None
+                if mh and mh["length"] >= 4:
+                    ctx.log(f"  flagged {j['chrom']}:{j['start']}-{j['end']} — {mh['length']} bp "
+                            f"microhomology ({mh['repeat']}); slippage explains it without an enzyme")
             par = paralog_offset_hit(j["end"] - j["start"], par_offsets)
             if par:
                 ctx.log(f"  flagged {j['chrom']}:{j['start']}-{j['end']} — span matches the "
@@ -378,6 +425,8 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             sc = score_junction(j, j["_motif"], kind, tissue, known_now)
             if par:
                 sc = round(sc - 25.0, 1)   # sinks to the bottom of the queue, still reviewable
+            if mh and mh["length"] >= 4:
+                sc = round(sc - 5.0 * min(mh["length"], 6), 1)
             loc = f"{j['chrom']}:{j['start']}-{j['end']}({j['strand']})"
             ev = {
                 "gene": g, "junction": loc, "compilation": compilation, "kind": kind,
@@ -387,6 +436,7 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
                 "donor_annotated_in_snaptron": j["left_annotated"] if j["strand"] != "-" else j["right_annotated"],
                 "acceptor_annotated_in_snaptron": j["right_annotated"] if j["strand"] != "-" else j["left_annotated"],
                 "ensembl": ens, "tissues": tissue, "prior_art": art, "paralog_offset": par,
+                "microhomology": mh, "mode": mode,
                 "links": {
                     "snaptron": f"{snaptron.BASE}/{compilation}/snaptron?regions={j['chrom']}:{j['start']}-{j['end']}",
                     "ensembl": f"https://www.ensembl.org/Homo_sapiens/Location/View?r={j['chrom'].removeprefix('chr')}:{j['start'] - 200}-{j['end'] + 200}",
@@ -401,7 +451,7 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             elif is_new:
                 new += 1
                 queued.append(cid)
-            gene_rows.append((cid, title, sc, j, kind, tissue, known_now, par))
+            gene_rows.append((cid, title, sc, j, kind, tissue, known_now, par, mh))
         if gene_rows:
             if "hits" in art:
                 pa = f"{art['hits']} paper(s)"
@@ -410,14 +460,16 @@ def mine_splice(ctx, genes, compilation: str = "gtexv2", min_samples: int = 200,
             else:
                 pa = "not run"
             lines += [f"## {g}", "", f"Prior art (Europe PMC, splicing papers): {pa}", "",
-                      "| id | junction | intron bp | kind | samples | median cov | top tissue | paralog offset | in Ensembl now | score |",
+                      "| id | junction | %s | kind | samples | median cov | top tissue | %s | in Ensembl now | score |"
+                      % ("removed bp" if mode == "excision" else "intron bp",
+                         "microhomology" if mode == "excision" else "paralog offset"),
                       "|---|---|---|---|---|---|---|---|---|---|"]
-            for cid, title, sc, j, kind, tissue, kn, par in gene_rows:
+            for cid, title, sc, j, kind, tissue, kn, par, mh in gene_rows:
                 tt = f"{tissue['top_tissue']} ({tissue['top'][0]['share']:.0%})" if tissue else "—"
                 kn_s = {True: "yes (auto-killed)", False: "**no**", None: "unchecked"}[kn]
                 lines.append(f"| c{cid} | {j['chrom']}:{j['start']}-{j['end']} | {j['end'] - j['start']:,} | "
                              f"{kind.replace('_', ' ')} | {j['samples_count']} | {j['coverage_median']} | "
-                             f"{tt} | {('**' + par['paralog'] + '**') if par else '—'} | {kn_s} | {sc} |")
+                             f"{tt} | {_flagcell(mode, par, mh)} | {kn_s} | {sc} |")
             lines.append("")
     lines += ["## Caveats", "",
               "- A recurrent unannotated junction is a lead, not a discovery: it can be an alignment artifact, "

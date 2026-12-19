@@ -385,12 +385,20 @@ def literature_discovery(ctx, disease: str = "", max_papers: int = 20,
 
 
 def conjecture_mine_splice(ctx, genes: str = "", compilation: str = "gtexv2", min_samples: int = 200,
-                           max_per_gene: int = 4, check_prior_art: bool = True):
-    """Conjectures: unannotated, recurrent splice junctions → review queue."""
+                           max_per_gene: int = 4, check_prior_art: bool = True,
+                           mode: str = "splice", min_coverage=None):
+    """Conjectures: unannotated, recurrent junctions → review queue.
+
+    mode 'splice' (default) looks for spliced introns. mode 'excision' looks for
+    short cut-and-reseal events ('scars'), which are not spliceosomal: no minimum
+    intron length, no splice-motif requirement, and each candidate is checked for
+    the microhomology that would let slippage explain it.
+    """
     from . import conjectures as cj
     return cj.mine_splice(ctx, genes, compilation=compilation, min_samples=int(min_samples),
                           max_per_gene=int(max_per_gene), check_prior_art=bool(check_prior_art),
-                          run_id=getattr(ctx, "run_id", None))
+                          run_id=getattr(ctx, "run_id", None), mode=mode,
+                          min_coverage=(float(min_coverage) if min_coverage is not None else None))
 
 
 def swarm_tick(ctx, max_dispatch: int = 1):
