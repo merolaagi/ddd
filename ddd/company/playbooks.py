@@ -397,8 +397,9 @@ def conjecture_mine_splice(ctx, genes: str = "", compilation: str = "gtexv2", mi
     from . import conjectures as cj
     return cj.mine_splice(ctx, genes, compilation=compilation, min_samples=int(min_samples),
                           max_per_gene=int(max_per_gene), check_prior_art=bool(check_prior_art),
-                          run_id=getattr(ctx, "run_id", None), mode=mode,
-                          min_coverage=(float(min_coverage) if min_coverage is not None else None))
+                          run_id=getattr(ctx, "run_id", None), mode=(mode or "splice"),
+                          min_coverage=(float(min_coverage)
+                                        if min_coverage not in (None, "", "None") else None))
 
 
 def swarm_tick(ctx, max_dispatch: int = 1):
