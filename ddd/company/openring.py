@@ -25,15 +25,20 @@ from .forge import (HUB_DROP, KNOWN_HITS, Candidate, Control,
 
 MINER = "open_ring"
 
-# What to walk through, and what to look for, by the kind of thing we start at.
-ROUTES = {
-    "disease": {"via": ["gene/protein", "pathway", "biological_process"],
-                "to": ["drug", "gene/protein"]},
-    "gene/protein": {"via": ["pathway", "biological_process", "gene/protein"],
-                     "to": ["disease", "drug"]},
-    "drug": {"via": ["gene/protein", "pathway"],
-             "to": ["disease"]},
+# What we claim about each kind of start, and what we would route through to get
+# there. The via list is a preference order, not a promise: it is intersected
+# with the edge types the node actually has, because routing through a type the
+# node does not carry is how a run fails for reasons unrelated to the biology.
+REPORT = {"disease": "drug", "gene/protein": "disease", "drug": "disease"}
+VIA_PREF = {
+    "disease": ["gene/protein", "pathway", "biological_process", "effect/phenotype"],
+    "gene/protein": ["pathway", "biological_process", "gene/protein", "effect/phenotype"],
+    "drug": ["gene/protein", "pathway"],
 }
+
+# Below this many annotated partners of the reported type, a held-out test is
+# impossible: hide one and too little is left to rank against.
+MIN_CONTROLLABLE = 2
 
 CONTROL_PROBE = 300   # how deep to rank the field when testing on hidden links
 
@@ -71,6 +76,34 @@ def _score(row: dict, novelty: int) -> tuple[float, dict]:
         "convergence": round(convergence, 1), "breadth": round(breadth, 1),
         "specificity": round(specificity, 1), "novelty": round(nov, 1),
         "actionable": actionable, "median_via_degree": sorted(degs)[len(degs) // 2] if degs else 0}
+
+
+def _route_for(ctx, name: str, etype: str, report_type: str = "") -> dict | None:
+    """Build the route from the edges this node actually carries.
+
+    Returns None when nothing usable is left, with the reason logged. The
+    alternative — walking a hardcoded route through types the node does not
+    have — produces a confident empty result, which is worse than an
+    admitted one."""
+    to_type = report_type or REPORT.get(etype)
+    if not to_type:
+        ctx.log(f"  no reported type defined for `{etype}`")
+        return None
+    have = kg.edge_types(name)
+    wanted = VIA_PREF.get(etype, [])
+    via = [t for t in wanted if have.get(t, 0) > 0]
+    missing = [t for t in wanted if not have.get(t, 0)]
+    if missing:
+        ctx.log(f"  no {', '.join(missing)} edges on this node — routing through "
+                f"{', '.join(via) if via else 'nothing'}")
+    if not via:
+        return None
+    if not have.get(to_type, 0):
+        ctx.log(f"  node has no {to_type} edges at all — nothing of the reported type to test on")
+        return {"via": via, "to": [to_type], "to_type": to_type,
+                "have": have, "partners_known": 0}
+    return {"via": via, "to": [to_type], "to_type": to_type,
+            "have": have, "partners_known": have.get(to_type, 0)}
 
 
 def _controls(ctx, name: str, route: dict, hub_drop: int = HUB_DROP) -> tuple[list[Control], dict]:
@@ -125,7 +158,7 @@ def _controls(ctx, name: str, route: dict, hub_drop: int = HUB_DROP) -> tuple[li
 
 
 def mine(ctx, starts, max_per_start: int = 8, limit: int = 40,
-         hub_drop: int = HUB_DROP, run_id=None) -> tuple[dict, list]:
+         hub_drop: int = HUB_DROP, report_type: str = "", run_id=None) -> tuple[dict, list]:
     """Mine open rings around each start entity. Returns (summary, report_lines)."""
     names = [s.strip() for s in str(starts).replace(",", "\n").split("\n") if s.strip()][:12]
     if not names:
@@ -141,30 +174,71 @@ def mine(ctx, starts, max_per_start: int = 8, limit: int = 40,
                  f"{hub_drop} edges are discarded; the rest are charged by degree.")
     lines.append("")
 
-    all_cands, per_start, aborted = [], [], []
+    all_cands, per_start, aborted, untestable = [], [], [], []
     for name in names:
         ent = _entity(name)
         if not ent:
             lines.append(f"## {name}\n\nNot in the graph — skipped.\n")
             continue
         etype = ent.get("type") or "disease"
-        route = ROUTES.get(etype)
+        ctx.log(f"{ent['name']} ({etype}) — checking what this node is connected to")
+        route = _route_for(ctx, ent["name"], etype, report_type)
         if not route:
-            lines.append(f"## {ent['name']}\n\nNo route defined for type `{etype}` — skipped.\n")
+            lines.append(f"## {ent['name']}")
+            lines.append("")
+            lines.append(f"**Skipped.** Nothing to route through: the node carries none of the edge "
+                         f"types this method walks (`{'`, `'.join(VIA_PREF.get(etype, []))}`). "
+                         "That is a property of the graph, not of the biology.")
+            lines.append("")
+            aborted.append(ent["name"])
             continue
 
-        ctx.log(f"{ent['name']} ({etype}) — testing the miner on known links first")
+        # A start with too few annotated partners of the reported type cannot be
+        # controlled by anyone: hide one and nothing is left to rank against.
+        if route["partners_known"] < MIN_CONTROLLABLE:
+            ctx.log(f"  only {route['partners_known']} {route['to_type']} edge(s) — not testable, skipping")
+            lines.append(f"## {ent['name']}")
+            lines.append("")
+            lines.append(f"**Not testable.** The graph gives it only "
+                         f"{route['partners_known']} annotated {route['to_type']}(s), so a held-out "
+                         "test cannot be built — hide one and there is nothing left to rank "
+                         "against. This is a limit of the annotation, not a verdict on the entity, "
+                         "and no method could do better here.")
+            lines.append("")
+            aborted.append(ent["name"])
+            untestable.append({"start": ent["name"], "reported_type": route["to_type"],
+                               "partners": route["partners_known"]})
+            continue
+
+        ctx.log(f"  routing {etype} → {'/'.join(route['via'])} → {route['to_type']}; "
+                f"{route['partners_known']} known {route['to_type']}(s) to test on")
         controls, cstats = _controls(ctx, ent["name"], route, hub_drop=hub_drop)
         verdict = run_controls(ctx, controls)
         verdict.update(cstats)
         if not verdict["ok"]:
-            msg = (f"controls failed ({verdict['found']}/{verdict['tested']} hidden links ranked in "
-                   f"the top third, needed {verdict['needed']})")
-            ctx.log(f"  {msg} — reporting nothing for {ent['name']}")
-            lines.append(f"## {ent['name']}\n\n**No candidates reported.** The miner {msg}: it could "
-                         "not recover links this entity genuinely has, so its ranking of unknown "
-                         "links carries no information here.\n")
             aborted.append(ent["name"])
+            lines.append(f"## {ent['name']}")
+            lines.append("")
+            if not verdict["tested"]:
+                # No control could be built at all. That is untested, which is a
+                # different thing from failed, and saying so matters.
+                reach = verdict.get("reachable", 0)
+                ctx.log(f"  no control could be built — not tested, reporting nothing")
+                lines.append(f"**Not tested.** Of its {verdict.get('partners', 0)} annotated "
+                             f"{route['to_type']}(s), only {reach} share any non-hub intermediate "
+                             "with it, so there was nothing to hold out and rank against. The miner "
+                             "was not run here — this is not a judgement that it would have failed.")
+                untestable.append({"start": ent["name"], "reported_type": route["to_type"],
+                                   "partners": verdict.get("partners", 0), "reachable": reach})
+            else:
+                msg = (f"{verdict['found']} of {verdict['tested']} hidden links ranked in the top "
+                       f"third of a {verdict.get('field', '?')}-candidate field, needed "
+                       f"{verdict['needed']}")
+                ctx.log(f"  controls failed ({msg}) — reporting nothing for {ent['name']}")
+                lines.append(f"**No candidates reported.** {msg.capitalize()}. The miner could not "
+                             "rank links this entity genuinely has above the rest of the field, so "
+                             "its ranking of unknown links carries no information here.")
+            lines.append("")
             continue
 
         rows = kg.open_rings(ent["name"], route["via"], route["to"],
@@ -244,6 +318,24 @@ def mine(ctx, starts, max_per_start: int = 8, limit: int = 40,
                  "next_actions": []}, lines)
 
     filed = file_candidates(ctx, MINER, all_cands, run_id)
+
+    if untestable:
+        want = untestable[0]["reported_type"]
+        try:
+            picks = kg.testable_starts("disease", want, min_partners=6, limit=10)
+        except Exception:
+            picks = []
+        if picks:
+            lines.append("## Start points that can actually be tested")
+            lines.append("")
+            lines.append(f"A held-out test needs several annotated {want}s to rank against. These "
+                         "have them:")
+            lines.append("")
+            lines.append(f"| start | annotated {want}s |")
+            lines.append("|---|---|")
+            for r in picks:
+                lines.append(f"| {r['name']} | {r['partners']} |")
+            lines.append("")
 
     lines.append("## What this is and is not")
     lines.append("")

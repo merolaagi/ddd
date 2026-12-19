@@ -110,6 +110,34 @@ def open_rings(a: str, b_types: list, c_types: list, limit: int = 40,
               limit=int(limit), hub_drop=int(hub_drop), ignore=list(ignore or []))
 
 
+def testable_starts(node_type: str = "disease", partner_type: str = "drug",
+                    min_partners: int = 6, limit: int = 15):
+    """Entities with enough annotated partners of one type to control a miner on.
+
+    A start point with two known drugs cannot be tested by anyone: hide one and
+    there is nothing left to rank against. This finds the ones where a held-out
+    test is possible at all, so a run is aimed rather than hopeful."""
+    return _q("""
+        match (a:Entity) where a.type = $ntype
+        with a, count{ (a)-[:REL]-(b:Entity) where b.type = $ptype } as n
+        where n >= $min
+        return a.name as name, n as partners
+        order by n desc limit $limit""",
+              ntype=node_type, ptype=partner_type,
+              min=int(min_partners), limit=int(limit))
+
+
+def edge_types(a: str) -> dict:
+    """Which target types a node actually links to, and how many of each.
+    Routing a miner through types a node does not have is how a run fails for
+    reasons that have nothing to do with the biology."""
+    rows = _q("""
+        match (n:Entity) where toLower(n.name) = toLower($a) with n limit 1
+        match (n)-[:REL]-(m:Entity)
+        return m.type as type, count(*) as n""", a=a)
+    return {r["type"]: r["n"] for r in rows}
+
+
 def two_hop_support(a: str, partners: list, b_types: list, hub_drop: int = 2500):
     """How many non-hub intermediates each named partner shares with A.
 

@@ -403,7 +403,8 @@ def conjecture_mine_splice(ctx, genes: str = "", compilation: str = "gtexv2", mi
 
 
 def conjecture_open_ring(ctx, starts: str = "", max_per_start: int = 8,
-                         limit: int = 40, hub_drop: int = 2500):
+                         limit: int = 40, hub_drop: int = 2500,
+                         report_type: str = ""):
     """Conjectures: two-hop links PrimeKG has but the literature has never paired.
 
     Each start entity is first tested on links it genuinely has: if the miner
@@ -413,6 +414,7 @@ def conjecture_open_ring(ctx, starts: str = "", max_per_start: int = 8,
     from . import openring
     return openring.mine(ctx, starts, max_per_start=int(max_per_start),
                          limit=int(limit), hub_drop=int(hub_drop),
+                         report_type=(report_type or ""),
                          run_id=getattr(ctx, "run_id", None))
 
 
